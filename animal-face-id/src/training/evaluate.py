@@ -31,6 +31,7 @@ from src.datasets.identity_registry import discover_registry
 from src.utils.metrics import compute_basic_metrics, compute_confusion, per_class_report, topk_accuracies
 from src.utils.plotting import plot_confusion_matrix, plot_per_class_accuracy, plot_topk
 from src.training.tta import ROTATION_ANGLES, pool_view_probabilities
+from src.training.sex_auxiliary import SEX_CLASSES, build_sex_head, sex_confusion, sex_labels, sex_metrics
 
 
 # ----------------------------------------------------------------------
@@ -72,6 +73,13 @@ def _load_checkpoint(
     model.eval()
     head.eval()
     head.output_class_names = checkpoint_class_names(checkpoint, checkpoint_path, class_count)
+    auxiliary = checkpoint.get('auxiliary_heads', {}).get('sex')
+    if auxiliary is not None:
+        if auxiliary['class_names'] != SEX_CLASSES:
+            raise ValueError('Checkpoint sex-class order is not supported.')
+        head.auxiliary_sex = build_sex_head(model_cfg.get('embedding_dim', 256))
+        head.auxiliary_sex.load_state_dict(auxiliary['state_dict'], strict=True)
+        head.auxiliary_sex.to(device).eval()
     return model, head
 
 
@@ -111,12 +119,17 @@ def _collect_outputs(
     logit_adjust: torch.Tensor | None = None,
     class_groups=None,
     tta_mode: str = "none",
+    sex_targets=None,
 ) -> Dict[str, Any]:
     all_labels: List[int] = []
     all_logits: List[np.ndarray] = []
     all_embeddings: List[np.ndarray] = []
     all_paths: List[str] = []
     all_view_probs: List[np.ndarray] = []
+    auxiliary_head = getattr(head, 'auxiliary_sex', None)
+    all_sex_probs, all_sex_labels = [], []
+    if auxiliary_head is not None and sex_targets is None:
+        raise ValueError('Sex labels are required for auxiliary evaluation metrics.')
     with torch.no_grad():
         for batch in dataloader:
             images = batch["image"].to(device, non_blocking=True)
@@ -124,7 +137,7 @@ def _collect_outputs(
             if (tta_mode == "none" and images.ndim != 4) or (tta_mode != "none" and images.ndim != 5):
                 raise ValueError("Image tensor dimensions disagree with the TTA mode")
             views = [images] if tta_mode == "none" else images.unbind(dim=1)
-            view_probs, view_embeddings = [], []
+            view_probs, view_embeddings, sex_view_probs = [], [], []
             # Forward one view batch at a time: seven views do not multiply GPU
             # activation memory, and ArcFace never receives the ground-truth label.
             for view in views:
@@ -136,6 +149,8 @@ def _collect_outputs(
                     logits = logits - logit_adjust
                 view_probs.append(torch.softmax(logits, dim=1))
                 view_embeddings.append(embedding)
+                if auxiliary_head is not None:
+                    sex_view_probs.append(torch.softmax(auxiliary_head(embedding), dim=1))
             if tta_mode == "none":
                 probs, embeddings = view_probs[0], view_embeddings[0]
             else:
@@ -143,6 +158,11 @@ def _collect_outputs(
                 probs = pool_view_probabilities(stacked, tta_mode)
                 embeddings = torch.nn.functional.normalize(torch.stack(view_embeddings).mean(dim=0), dim=1)
                 all_view_probs.append(stacked.cpu().numpy())
+            if auxiliary_head is not None:
+                sex_probs = (sex_view_probs[0] if tta_mode == 'none' else
+                             pool_view_probabilities(torch.stack(sex_view_probs, dim=1), tta_mode))
+                all_sex_probs.append(sex_probs.cpu().numpy())
+                all_sex_labels.append(sex_targets[labels].cpu().numpy())
 
             all_labels.extend(labels.cpu().numpy().tolist())
             all_logits.append(probs.cpu().numpy())
@@ -151,13 +171,16 @@ def _collect_outputs(
                 all_paths.extend(batch["path"])
             else:
                 all_paths.extend([""] * labels.shape[0])
-    return {
+    result = {
         "labels": np.array(all_labels, dtype=np.int64),
         "logits": np.concatenate(all_logits, axis=0),
         "embeddings": np.concatenate(all_embeddings, axis=0),
         "paths": all_paths,
         "view_probabilities": np.concatenate(all_view_probs, axis=0) if all_view_probs else None,
     }
+    if auxiliary_head is not None:
+        result.update(sex_probabilities=np.concatenate(all_sex_probs), sex_labels=np.concatenate(all_sex_labels))
+    return result
 
 
 # ----------------------------------------------------------------------
@@ -354,12 +377,20 @@ def run_final_evaluation(
     logit_adjust = build_logit_adjustment(data_cfg, logit_adjust_tau, len(class_names), dev)
     if logit_adjust is not None:
         print(f"[logit-adjust] tau={logit_adjust_tau} over {len(class_names)} classes")
+    auxiliary_kwargs = {}
+    sex_label_info = None
+    if getattr(head, 'auxiliary_sex', None) is not None:
+        if registry is None:
+            raise ValueError('Auxiliary sex evaluation requires the canonical identity registry.')
+        targets, sex_label_info = sex_labels(class_names, registry.path)
+        auxiliary_kwargs['sex_targets'] = targets.to(dev)
 
     outputs = _collect_outputs(
         model=model, head=head, dataloader=test_loader, device=dev,
         head_type=config["model"].get("head", "linear"), logit_adjust=logit_adjust,
         class_groups=class_groups,
         tta_mode=tta_mode,
+        **auxiliary_kwargs,
     )
     labels, logits = outputs["labels"], outputs["logits"]
     embeddings, paths = outputs["embeddings"], outputs["paths"]
@@ -403,6 +434,21 @@ def run_final_evaluation(
         "precision_weighted": basic["precision_weighted"],
         "recall_weighted": basic["recall_weighted"],
     }
+    if 'sex_probabilities' in outputs:
+        sex_scores = torch.from_numpy(outputs['sex_probabilities'])
+        sex_truth = torch.from_numpy(outputs['sex_labels'])
+        summary['auxiliary_sex'] = {**sex_metrics(sex_confusion(sex_scores, sex_truth), len(sex_truth)),
+                                    'class_names': SEX_CLASSES, 'label_metadata': sex_label_info,
+                                    'tta_mode': tta_mode, 'used_to_filter_id_predictions': False}
+        import csv
+        with (out_dir / f'{stem}_sex_predictions.csv').open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=['image_path', 'true_sex', 'predicted_sex',
+                                                       'female_probability', 'male_probability'])
+            writer.writeheader()
+            for path, truth, scores in zip(paths, outputs['sex_labels'], outputs['sex_probabilities']):
+                writer.writerow({'image_path': path, 'true_sex': SEX_CLASSES[int(truth)] if truth >= 0 else 'unknown',
+                    'predicted_sex': SEX_CLASSES[int(scores.argmax())],
+                    'female_probability': float(scores[0]), 'male_probability': float(scores[1])})
     (out_dir / f"{stem}_metrics_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if outputs["view_probabilities"] is not None:
         np.savez_compressed(

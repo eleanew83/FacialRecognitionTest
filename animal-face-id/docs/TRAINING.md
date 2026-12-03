@@ -51,6 +51,136 @@ The model starts from the same ImageNet initialization policy as the previous
 winner; it does not fine-tune that saved face checkpoint. Gallery rebuilding is
 a subsequent inference step after the training result is available.
 
+## Matched ID + sex experiment
+
+[`compare_after_review_sex.yaml`](../configs/compare_after_review_sex.yaml) copies
+the reviewed ID-only configuration above and adds a separate linear sex head on
+the shared 256-dimensional embedding. The objective is
+`ID cross-entropy + 0.1 × sex cross-entropy`. Both heads train the shared backbone.
+The augmentation, optimizer, seed, 30 epochs, training samples and frozen
+validation/test cohorts match the ID-only control. Auxiliary-head initialization
+preserves the main random-number stream. Best-checkpoint selection still uses
+**ID validation Top-1 only**. Sex predictions never filter ID predictions.
+
+Labels come from the canonical identity registry: 97 female and 52 male
+identities, covering all current images. An explicit `sex_label` overrides the
+registry's `gender` field; unknown labels are excluded from sex loss and sex
+metrics without excluding their images from ID training or evaluation. This
+pilot uses the registry annotations; it does not establish their biological
+accuracy or sex generalization to unseen identities.
+
+Check the setup and submit the separate experiment:
+
+```bash
+cd /rds/user/ylj20/hpc-work/FacialRecognitionTest/animal-face-id
+bash scripts/run_reviewed_rot45_sex_gpu.sh --check-only
+sbatch scripts/run_reviewed_rot45_sex_gpu.sh
+```
+
+The same GPU resources as the ID-only run are requested. Its existing command
+remains `sbatch scripts/run_reviewed_rot45_gpu.sh`; submit that control too if it
+has not already been submitted. The two jobs have independent output names and
+refuse to overwrite existing runs. Neither job resplits the dataset.
+
+Outputs:
+
+- Best weights: `artifacts/reviewed_rot45_sex_w01_common_20261126_best.pt`.
+  Last weights and epoch metrics use the same prefix. The checkpoint keeps the
+  existing ID weights and class order, with sex weights stored separately under
+  `auxiliary_heads.sex`.
+- Config/input snapshots, evaluation and comparisons:
+  `artifacts/reviewed_training/rot45_sex_w01_20261126/`.
+- Scheduler logs: `artifacts/ltr_logs/JOBID_reviewed_rot45_sex.out` and `.err`.
+
+Training CSVs retain ID loss/accuracy and add total loss, sex loss, sex accuracy,
+balanced accuracy and annotation coverage. Final evaluation uses the same seven
+rotation views and probability averaging for both heads, writes sex probabilities
+to `*_sex_predictions.csv`, and includes sex balanced accuracy, per-sex recalls
+and a confusion matrix in `*_metrics_summary.json`.
+
+The job compares against the historical winner automatically. If the cleaned
+ID-only run has finished, it also creates `clean_baseline_comparison.json` and
+`per_individual_comparison.csv`. Otherwise, after both jobs finish, run:
+
+```bash
+source /rds/user/ylj20/hpc-work/venvs/macaque/bin/activate
+python tools/compare_sex_experiment.py
+```
+
+This verifies matched training settings and exact test photos, reports ID
+accuracy/macro-F1 changes and same-sex versus cross-sex ID errors, and pairs
+per-individual recall/F1. Accuracy confidence intervals resample source-camera
+groups. This is one matched-seed pilot; those intervals do not measure variation
+between training seeds.
+
+## Wider-crop pilot (1.5x, ID only)
+
+The independent wider-crop experiment keeps the ±45° winner's training settings,
+seed 42, 30 epochs, all 6,876 training samples and the same underlying common
+1,236 validation / 1,391 test face samples. It expands each approved face box to
+1.5 times its width and height, centred on the same face and clipped to the
+preserved source image. This adds nearby head/neck/background context; it is not
+a full-body or segmentation experiment. Image size remains 224×224, so the face
+occupies less of the input. There is no auxiliary sex head.
+
+Historical detector boxes were not saved. The CPU preparation stage locates each
+approved JPEG in its exact preserved source photograph, then requires that the
+recovered narrow box reproduces the reviewed JPEG **byte for byte** with the
+original encoder. Manual corrections use their saved normalized face boxes and
+the same exact reconstruction check. Unmatched images fail preparation rather
+than being dropped, redetected, relabelled or silently replaced. Source-byte
+hashes are checked too. Expanded JPEGs use the corresponding original encoder.
+Missing context outside the preserved source cannot be recovered; the geometry
+summary records clipping and crops that could not expand.
+
+Metadata preflight (does not submit jobs):
+
+```bash
+source /rds/user/ylj20/hpc-work/venvs/macaque/bin/activate
+cd /rds/user/ylj20/hpc-work/FacialRecognitionTest/animal-face-id
+python tools/submit_reviewed_wide.py
+```
+
+Queue CPU preparation and a dependent GPU job:
+
+```bash
+python tools/submit_reviewed_wide.py --submit
+```
+
+Preparation requests four CPUs, 12 GB and one hour in `icelake` under
+`LEMOINE-SL3-CPU`. Training requests the existing one-Ampere-GPU resources and
+two-hour limit under `LEMOINE-SL3-GPU`. It starts only after successful preparation
+(`afterok`); invalid dependencies cancel the training job. Both jobs have the
+existing email notifications to `ylj20@cam.ac.uk`. Receipt and frozen plan:
+`artifacts/reviewed_training/wide15_20261203_plan_jobs.json` and
+`wide15_20261203_plan.json`. An existing receipt prevents duplicate submissions.
+
+Prepared images, split manifest, paired benchmark, geometry audit and generated
+training config live in `data/macaque_faces/wide15_2026-12-03/`. The reviewed
+dataset and active dataset pointer remain unchanged. Preparation publishes the
+new folder atomically only after every image passes validation. No folds change.
+
+Best weights: `artifacts/reviewed_rot45_wide15_common_20261203_best.pt`.
+Training/evaluation snapshots and comparisons:
+`artifacts/reviewed_training/rot45_wide15_20261203/`.
+Logs: `artifacts/ltr_logs/JOBID_wide15_prepare.out/.err` and
+`JOBID_reviewed_wide15.out/.err`.
+
+Because expanded crops have different pixels, this experiment has a new hashed
+benchmark explicitly paired to the original common benchmark by reviewed crop
+SHA, canonical identity and source-photo group. It never substitutes new hashes
+into the old frozen benchmark. Final evaluation uses seven-angle mean TTA.
+Historical comparison is automatic; comparison with the cleaned ID-only control
+is automatic if that run has completed. Otherwise, after the control finishes:
+
+```bash
+python tools/compare_wide_experiment.py
+```
+
+This writes paired ID accuracy/macro-F1 changes and per-individual recall/F1,
+with accuracy intervals resampled by source-photo group. This is one seed and
+does not establish robustness across training runs.
+
 ## 1. Understanding the Configuration Files
 
 All training parameters are defined in YAML files located in the `configs/` directory. You can select a configuration or create a new one to run an experiment.

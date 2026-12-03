@@ -17,6 +17,9 @@ from src.config.base import TrainingConfig, load_config
 from src.datasets.dataset_registry import build_dataloader
 from src.models.backbones import build_backbone
 from src.models.losses import build_classifier_head, build_loss, class_balanced_weights
+from src.training.sex_auxiliary import (
+    UNKNOWN_SEX, auxiliary_sex_loss, build_sex_head, sex_confusion, sex_labels, sex_metrics, sex_settings,
+)
 
 
 def _prepare_device(device_str: str) -> torch.device:
@@ -60,10 +63,19 @@ def _run_phase(
     scaler: torch.cuda.amp.GradScaler | None = None,
     grad_clip: float | None = None,
     use_amp: bool = False,
-) -> Dict[str, float]:
+    sex_head=None,
+    sex_targets=None,
+    sex_weight: float = 0.0,
+) -> Dict[str, Any]:
     train_mode = optimizer is not None
     model.train(train_mode)
     head.train(train_mode)
+    if sex_head is not None:
+        if sex_targets is None:
+            raise ValueError('Auxiliary sex targets are required.')
+        sex_head.train(train_mode)
+    auxiliary_confusion = torch.zeros(2, 2, dtype=torch.long)
+    total_joint_loss = total_sex_loss = sex_known = 0
 
     total_loss = 0.0
     total_samples = 0
@@ -82,6 +94,12 @@ def _run_phase(
             else:
                 logits = head(embeddings)
             loss = criterion(logits, labels)
+            joint_loss = loss
+            if sex_head is not None:
+                sex_logits = sex_head(embeddings)
+                targets = sex_targets[labels]
+                sex_loss = auxiliary_sex_loss(sex_logits, targets)
+                joint_loss = loss + sex_weight * sex_loss
 
         # Accuracy is measured on margin-free logits, i.e. how the model is actually
         # scored at inference. Applying the margin here would need the labels and
@@ -95,21 +113,33 @@ def _run_phase(
         if train_mode:
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:
-                scaler.scale(loss).backward()
+                scaler.scale(joint_loss).backward()
                 if grad_clip is not None:
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(list(model.parameters()) + list(head.parameters()), grad_clip)
+                    parameters = list(model.parameters()) + list(head.parameters())
+                    if sex_head is not None:
+                        parameters += list(sex_head.parameters())
+                    torch.nn.utils.clip_grad_norm_(parameters, grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                loss.backward()
+                joint_loss.backward()
                 if grad_clip is not None:
-                    torch.nn.utils.clip_grad_norm_(list(model.parameters()) + list(head.parameters()), grad_clip)
+                    parameters = list(model.parameters()) + list(head.parameters())
+                    if sex_head is not None:
+                        parameters += list(sex_head.parameters())
+                    torch.nn.utils.clip_grad_norm_(parameters, grad_clip)
                 optimizer.step()
 
         batch_size = labels.size(0)
         total_samples += batch_size
         total_loss += loss.item() * batch_size
+        if sex_head is not None:
+            known = int((targets != UNKNOWN_SEX).sum().item())
+            total_joint_loss += joint_loss.item() * batch_size
+            total_sex_loss += sex_loss.item() * known
+            sex_known += known
+            auxiliary_confusion += sex_confusion(sex_logits.detach(), targets)
         topk = _compute_topk(metric_logits, labels, topk=(1, 5))
         total_top1 += topk[1]
         total_top5 += topk.get(5, 0.0)
@@ -124,6 +154,10 @@ def _run_phase(
         num_classes = None
     if num_classes is None or num_classes >= 5:
         metrics["top5"] = total_top5 / max(total_samples, 1)
+    if sex_head is not None:
+        metrics.update(total_loss=total_joint_loss / max(total_samples, 1),
+                       sex_loss=total_sex_loss / sex_known if sex_known else None,
+                       **sex_metrics(auxiliary_confusion, total_samples))
     return metrics
 
 
@@ -136,6 +170,9 @@ def _save_checkpoint(
     best_metric: float,
     config: dict[str, Any],
     class_names=None,
+    sex_head=None,
+    sex_weight=None,
+    sex_label_info=None,
 ) -> None:
     payload = {
         "epoch": epoch,
@@ -146,6 +183,10 @@ def _save_checkpoint(
         "config": config,
         "class_names": list(class_names) if class_names is not None else None,
     }
+    if sex_head is not None:
+        payload['auxiliary_heads'] = {'sex': {'state_dict': sex_head.state_dict(),
+            'class_names': ['female', 'male'], 'loss_weight': sex_weight,
+            'label_metadata': sex_label_info, 'input': 'shared_normalized_embedding'}}
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, path)
 
@@ -169,6 +210,13 @@ def _append_metrics_csv(
         "val_top1": val_metrics.get("top1"),
         "val_top5": val_metrics.get("top5"),
     }
+    if 'sex_loss' in train_metrics:
+        for phase, metrics in [('train', train_metrics), ('val', val_metrics)]:
+            for field in ('total_loss', 'sex_loss', 'sex_accuracy', 'sex_balanced_accuracy',
+                          'sex_coverage', 'sex_known_samples', 'sex_unknown_samples'):
+                key = phase + '_' + field
+                headers.append(key)
+                row[key] = metrics[field]
     write_header = not csv_path.exists()
     with csv_path.open("a", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=headers)
@@ -185,6 +233,7 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
     model_cfg = config["model"]
     trainer_cfg = config["trainer"]
     run_name = config.get("name", "macaque-face-id")
+    sex_weight = sex_settings(config)
 
     _set_seed(trainer_cfg.get("seed"))
 
@@ -220,6 +269,14 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
     )
     loss_name = trainer_cfg.get("loss", "cross_entropy")
     device = _prepare_device(trainer_cfg.get("device", "cuda"))
+    sex_head = sex_targets = sex_label_info = None
+    if sex_weight is not None:
+        sex_targets, sex_label_info = sex_labels(class_names, data_cfg['identity_registry'])
+        if any(n == 0 for n in sex_label_info['identity_counts'].values()):
+            raise ValueError('Sex-head training requires known examples of both sexes.')
+        sex_head = build_sex_head(model_cfg.get('embedding_dim', 256)).to(device)
+        sex_targets = sex_targets.to(device)
+        print(f'[Auxiliary sex] weight={sex_weight}; labels={sex_label_info}', flush=True)
 
     # Long-tail recognition loss: per-class weights from training-set frequencies.
     class_weight = None
@@ -245,6 +302,8 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
     head.to(device)
 
     params = list(model.parameters()) + list(head.parameters())
+    if sex_head is not None:
+        params += list(sex_head.parameters())
     optimizer = optim.AdamW(
         params,
         lr=trainer_cfg.get("lr", 3e-4),
@@ -287,6 +346,7 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
             scaler=scaler,
             grad_clip=grad_clip,
             use_amp=use_amp,
+            sex_head=sex_head, sex_targets=sex_targets, sex_weight=sex_weight or 0.0,
         )
         val_metrics = _run_phase(
             model=model,
@@ -299,6 +359,7 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
             scaler=None,
             grad_clip=None,
             use_amp=False,
+            sex_head=sex_head, sex_targets=sex_targets, sex_weight=sex_weight or 0.0,
         )
 
         lr_current = optimizer.param_groups[0]["lr"]
@@ -308,6 +369,12 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
             f"train_loss={train_metrics['loss']:.4f} top1={train_metrics['top1']:.4f} | "
             f"val_loss={val_metrics['loss']:.4f} top1={val_metrics['top1']:.4f}"
         )
+        if sex_head is not None:
+            display = lambda value: 'n/a' if value is None else f'{value:.4f}'
+            print(f"  sex CE train={display(train_metrics['sex_loss'])} val={display(val_metrics['sex_loss'])} | "
+                  f"sex balanced accuracy train={display(train_metrics['sex_balanced_accuracy'])} "
+                  f"val={display(val_metrics['sex_balanced_accuracy'])} | "
+                  f"joint loss train={train_metrics['total_loss']:.4f} val={val_metrics['total_loss']:.4f}", flush=True)
 
         if scheduler is not None:
             scheduler.step()
@@ -317,8 +384,10 @@ def train_closed_set(config: dict[str, Any] | TrainingConfig) -> None:
         # Save checkpoints
         if val_metrics["top1"] >= best_top1:
             best_top1 = val_metrics["top1"]
-            _save_checkpoint(best_path, model, head, optimizer, epoch, best_top1, config, class_names)
-        _save_checkpoint(last_path, model, head, optimizer, epoch, best_top1, config, class_names)
+            _save_checkpoint(best_path, model, head, optimizer, epoch, best_top1, config, class_names,
+                             sex_head, sex_weight, sex_label_info)
+        _save_checkpoint(last_path, model, head, optimizer, epoch, best_top1, config, class_names,
+                         sex_head, sex_weight, sex_label_info)
 
     print(f"Best val top-1: {best_top1:.4f}")
     print(f"Checkpoints saved to: {best_path} (best), {last_path} (last)")
